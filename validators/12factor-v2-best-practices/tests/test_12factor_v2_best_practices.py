@@ -188,11 +188,11 @@ def test_hand_coded_relation_is_reported(tmp_path: Path) -> None:
     ],
 )
 def test_shell_remaps_are_reported(tmp_path: Path, name: str, content: str, expected: str) -> None:
-    write_project(tmp_path, **{name: content})
+    write_project(tmp_path, **{f"charm/{name}": content})
     result = findings(tmp_path, "env-remap")
     assert len(result) == 1
     assert expected in result[0]
-    assert result[0].startswith(f"{name}:")
+    assert result[0].startswith(f"charm/{name}:")
 
 
 def test_rockcraft_service_environment_remap(tmp_path: Path) -> None:
@@ -238,7 +238,7 @@ def test_same_name_and_unrelated_assignments_are_ignored(tmp_path: Path) -> None
     write_project(
         tmp_path,
         **{
-            "a.sh": 'export FLASK_DEBUG="$FLASK_DEBUG"\nexport HOME=$HOME_DIR\n',
+            "charm/a.sh": 'export FLASK_DEBUG="$FLASK_DEBUG"\nexport HOME=$HOME_DIR\n',
             "charm/src/charm.py": (
                 'env["X"] = "static"\n'
                 "class Billing(CustomRelation):\n"
@@ -348,3 +348,21 @@ def test_custom_relation_contract_and_practices(tmp_path: Path) -> None:
     assert "never calls on_change" in practices
     assert "non-string value 8080" in practices
     assert "does not override ensure_ready" in practices
+
+
+def test_remap_suggestion_uses_the_owning_charm(tmp_path: Path) -> None:
+    write_project(tmp_path)
+    other = tmp_path / "other"
+    (other / "src").mkdir(parents=True)
+    (other / "charmcraft.yaml").write_text(
+        CHARMCRAFT.replace("name: flask-k8s", "name: other-k8s").replace(
+            "    log-level:\n      type: string\n      description: Log level.\n", ""
+        )
+    )
+    (other / "paas-config.yaml").write_text(PAAS_CONFIG)
+    (other / "start.sh").write_text("export LOG_LEVEL=$FLASK_LOG_LEVEL\n")
+    (tmp_path / "charm" / "start.sh").write_text("export LEVEL=$FLASK_LOG_LEVEL\n")
+    result = findings(tmp_path, "env-remap")
+    by_location = {line.split(":", 1)[0]: line for line in result}
+    assert "config.options: {log-level: {env-var: LEVEL}}" in by_location["charm/start.sh"]
+    assert "config.options" not in by_location["other/start.sh"]

@@ -95,9 +95,14 @@ def _relative(path: Path, root: Path) -> str:
         return str(path)
 
 
+def _owning_charm(project: Project, path: Path) -> CharmProject | None:
+    """Return the charm whose directory contains ``path``, preferring the closest one."""
+    candidates = [charm for charm in project.charms if path.is_relative_to(charm.directory)]
+    return max(candidates, key=lambda charm: len(charm.directory.parts), default=None)
+
+
 def check_env_remap(project: Project) -> list[str]:
     """Return remapping code that paas-config.yaml ``config.options`` or ``env`` replaces."""
-    charm = project.charms[0] if project.charms else None
     remaps: list[Remap] = find_shell_remaps(project)
     for rock in project.rocks:
         remaps += find_rock_environment_remaps(rock, project.root)
@@ -110,6 +115,7 @@ def check_env_remap(project: Project) -> list[str]:
             if remap.source and remap.destination
             else "overrides environment generation"
         )
+        charm = _owning_charm(project, remap.path)
         findings.append(
             f"{remap.location}: {what}; replace it in paas-config.yaml with "
             f"{suggest(remap, charm)} and delete the remapping code"

@@ -18,7 +18,7 @@ eligibility:
     - name: Not yet on paas-charm 2.x, use the 12factor-v2-upgrade recipe first
       command: >-
         uvx --from '{RECIPE_GIT_URL_BASE}#subdirectory=validators/paas-charm-v2'
-        paas-charm-v2 . --check charm-base --check rock-base
+        paas-charm-v2 . --check charm-base --check rock-base --check paas-charm-major
       exit_code: 1
     - name: Already follows the required best practices
       command: >-

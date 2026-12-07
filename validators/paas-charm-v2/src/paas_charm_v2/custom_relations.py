@@ -47,6 +47,14 @@ class ClassInfo:
     relation_name_line: int | None = None
 
 
+@dataclass(frozen=True)
+class MethodRef:
+    """A method together with the class that defines it."""
+
+    owner: ClassInfo
+    node: ast.FunctionDef
+
+
 @dataclass
 class Analysis:
     """Findings of the contract analysis of one charm."""
@@ -144,14 +152,42 @@ def _ancestry(info: ClassInfo, classes: dict[str, ClassInfo]) -> list[ClassInfo]
     return chain
 
 
-def _inherited(info: ClassInfo, classes: dict[str, ClassInfo], attribute: str) -> object:
-    """Return the first ``relation_name`` or method found along the ancestry."""
+def _inherited_relation_name(info: ClassInfo, classes: dict[str, ClassInfo]) -> str | None:
+    """Return the first ``relation_name`` found along the ancestry."""
     for item in _ancestry(info, classes):
-        if attribute == "relation_name" and item.relation_name:
+        if item.relation_name:
             return item.relation_name
-        if attribute in item.methods:
-            return item.methods[attribute]
     return None
+
+
+def _inherited_method(
+    info: ClassInfo, classes: dict[str, ClassInfo], name: str
+) -> MethodRef | None:
+    """Return the effective method ``name`` and the class that defines it."""
+    for item in _ancestry(info, classes):
+        if name in item.methods:
+            return MethodRef(item, item.methods[name])
+    return None
+
+
+def _accepts_on_change(function: ast.FunctionDef) -> bool:
+    """Return whether the method accepts the ``on_change`` keyword the framework passes."""
+    args = function.args
+    names = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+    return "on_change" in names or args.kwarg is not None
+
+
+def _uses_on_change(function: ast.FunctionDef) -> bool:
+    """Return whether the method passes ``on_change`` on to the framework."""
+    args = function.args
+    names = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+    names -= {"self", "cls"}
+    return any(
+        isinstance(node, ast.Name) and node.id in names for node in ast.walk(function)
+    ) or any(
+        isinstance(node, ast.Attribute) and node.attr == "_framework_observe"
+        for node in ast.walk(function)
+    )
 
 
 def _registrations(
@@ -329,13 +365,16 @@ def _check_relation_class(
 ) -> None:
     """Report contract and practice findings for one registered relation class."""
     location = where(info.path, info.node.lineno)
-    if "__init__" in info.methods:
+
+    init = _inherited_method(info, classes, "__init__")
+    if init is not None:
         analysis.contract.append(
-            f"{where(info.path, info.methods['__init__'].lineno)}: {info.name} overrides "
+            f"{where(init.owner.path, init.node.lineno)}: {init.owner.name} overrides "
             "__init__; paas-charm instantiates cls(charm) and injects context afterwards, so "
             "move this logic into setup()"
         )
-    setup = _inherited(info, classes, "setup")
+
+    setup = _inherited_method(info, classes, "setup")
     external_bases = any(
         base not in classes and base != "CustomRelation"
         for c in _ancestry(info, classes)
@@ -346,45 +385,47 @@ def _check_relation_class(
             f"{location}: {info.name} does not implement setup(self, on_change); "
             "it is abstract and the class cannot be instantiated"
         )
-    elif isinstance(setup, ast.FunctionDef):
-        parameters = [a.arg for a in setup.args.args[1:]]
-        uses_on_change = any(
-            isinstance(node, ast.Name) and node.id in parameters for node in ast.walk(setup)
-        ) or any(
-            isinstance(node, ast.Attribute) and node.attr == "_framework_observe"
-            for node in ast.walk(setup)
-        )
-        if not uses_on_change:
+    elif setup is not None:
+        setup_location = where(setup.owner.path, setup.node.lineno)
+        if not _accepts_on_change(setup.node):
+            analysis.contract.append(
+                f"{setup_location}: {setup.owner.name}.setup does not accept the on_change "
+                "keyword argument; paas-charm calls setup(on_change=...)"
+            )
+        elif not _uses_on_change(setup.node):
             analysis.practices.append(
-                f"{where(info.path, setup.lineno)}: {info.name}.setup never calls on_change or "
+                f"{setup_location}: {setup.owner.name}.setup never calls on_change or "
                 "_framework_observe; relation changes will not reconcile the workload"
             )
 
-    ensure_ready = info.methods.get("ensure_ready")
+    ensure_ready = _inherited_method(info, classes, "ensure_ready")
     if ensure_ready is not None:
-        for name, line in _raised_names(ensure_ready):
+        for name, line in _raised_names(ensure_ready.node):
             if name not in RELATION_ERRORS:
                 analysis.contract.append(
-                    f"{where(info.path, line)}: {info.name}.ensure_ready raises {name}; raise "
-                    "RelationDataError or InvalidRelationDataError so paas-charm blocks the "
-                    "unit instead of failing the hook"
+                    f"{where(ensure_ready.owner.path, line)}: {ensure_ready.owner.name}."
+                    f"ensure_ready raises {name}; raise RelationDataError or "
+                    "InvalidRelationDataError so paas-charm blocks the unit instead of "
+                    "failing the hook"
                 )
 
-    gen_environment = info.methods.get("gen_environment")
+    gen_environment = _inherited_method(info, classes, "gen_environment")
     if gen_environment is not None:
-        for name, line in _raised_names(gen_environment):
+        for name, line in _raised_names(gen_environment.node):
             analysis.practices.append(
-                f"{where(info.path, line)}: {info.name}.gen_environment raises {name}; it is "
-                "called even when the relation is not ready and should return {} instead"
+                f"{where(gen_environment.owner.path, line)}: {gen_environment.owner.name}."
+                f"gen_environment raises {name}; it is called even when the relation is not "
+                "ready and should return {} instead"
             )
-        for node in ast.walk(gen_environment):
+        for node in ast.walk(gen_environment.node):
             if not isinstance(node, ast.Dict):
                 continue
             for key, value in zip(node.keys, node.values, strict=True):
                 if isinstance(value, ast.Constant) and not isinstance(value.value, str):
                     analysis.practices.append(
-                        f"{where(info.path, value.lineno)}: {info.name}.gen_environment "
-                        f"returns a non-string value {value.value!r}; return dict[str, str]"
+                        f"{where(gen_environment.owner.path, value.lineno)}: "
+                        f"{gen_environment.owner.name}.gen_environment returns a non-string "
+                        f"value {value.value!r}; return dict[str, str]"
                     )
                 if (
                     isinstance(key, ast.Constant)
@@ -392,17 +433,22 @@ def _check_relation_class(
                     and key.value.startswith(GENERATED_ENV_PREFIXES)
                 ):
                     analysis.practices.append(
-                        f"{where(info.path, key.lineno)}: {info.name}.gen_environment sets "
-                        f"{key.value}, which overwrites a variable paas-charm generates"
+                        f"{where(gen_environment.owner.path, key.lineno)}: "
+                        f"{gen_environment.owner.name}.gen_environment sets {key.value}, "
+                        "which overwrites a variable paas-charm generates"
                     )
-        if "ensure_ready" not in {m for c in _ancestry(info, classes) for m in c.methods}:
+        if ensure_ready is None:
             analysis.practices.append(
                 f"{location}: {info.name} emits environment but does not override "
                 "ensure_ready; raise RelationDataError there when relation data is missing"
             )
 
-    for method in info.methods.values():
-        for node in ast.walk(method):
+    effective: dict[str, MethodRef] = {}
+    for ancestor in _ancestry(info, classes):
+        for name, node in ancestor.methods.items():
+            effective.setdefault(name, MethodRef(ancestor, node))
+    for ref in effective.values():
+        for node in ast.walk(ref.node):
             if (
                 isinstance(node, ast.Attribute)
                 and node.attr in late_attributes
@@ -410,9 +456,10 @@ def _check_relation_class(
                 and node.value.attr == "charm"
             ):
                 analysis.contract.append(
-                    f"{where(info.path, node.lineno)}: {info.name}.{method.name} reads "
-                    f"self.charm.{node.attr}, which the charm sets after super().__init__(); "
-                    "custom relations are set up before that, so keep this state in the relation"
+                    f"{where(ref.owner.path, node.lineno)}: {ref.owner.name}.{ref.node.name} "
+                    f"reads self.charm.{node.attr}, which the charm sets after "
+                    "super().__init__(); custom relations are set up before that, so keep "
+                    "this state in the relation"
                 )
 
 
@@ -450,7 +497,7 @@ def analyse(
                     "custom_relations, so paas-charm never sets it up"
                 )
                 continue
-        relation_name = _inherited(info, classes, "relation_name")
+        relation_name = _inherited_relation_name(info, classes)
         if not relation_name:
             analysis.contract.append(
                 f"{location}: {name} does not set relation_name to a string literal or a "
@@ -501,4 +548,7 @@ def analyse(
 
     _check_relation_errors(trees, analysis, where)
     _check_observers(trees, classes, relation_classes, analysis, where)
+    # A method inherited by several registered classes is reported once.
+    analysis.contract = list(dict.fromkeys(analysis.contract))
+    analysis.practices = list(dict.fromkeys(analysis.practices))
     return analysis

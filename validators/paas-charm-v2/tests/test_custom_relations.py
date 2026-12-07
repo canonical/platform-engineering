@@ -228,3 +228,62 @@ def test_dynamic_registration_does_not_report_unlisted(tmp_path: Path) -> None:
 
 def test_syntax_error_is_reported(tmp_path: Path) -> None:
     assert any("cannot be parsed" in f for f in run(tmp_path, "def (:\n").contract)
+
+
+def test_setup_must_accept_on_change(tmp_path: Path) -> None:
+    source = GOOD_RELATION.replace(
+        "    def setup(self, on_change):\n"
+        "        self._requirer = Requirer(self.charm)\n"
+        "        self._framework_observe(self._requirer.on.changed, on_change)\n",
+        "    def setup(self):\n"
+        "        self._requirer = Requirer(self.charm)\n"
+        "        self._framework_observe(self._requirer.on.changed, self._on_changed)\n",
+    )
+    analysis = run(tmp_path, source)
+    assert any("does not accept the on_change keyword" in f for f in analysis.contract)
+
+
+@pytest.mark.parametrize(
+    "signature",
+    ["def setup(self, *, on_change):", "def setup(self, **kwargs):"],
+)
+def test_setup_accepts_keyword_forms(tmp_path: Path, signature: str) -> None:
+    source = GOOD_RELATION.replace("    def setup(self, on_change):", f"    {signature}").replace(
+        "self._framework_observe(self._requirer.on.changed, on_change)", "pass"
+    )
+    analysis = run(tmp_path, source)
+    assert analysis.contract == []
+
+
+def test_inherited_init_is_reported_once(tmp_path: Path) -> None:
+    source = GOOD_RELATION.replace(
+        'class TemporalRelation(CustomRelation):\n    relation_name = "temporal"',
+        'class Base(CustomRelation):\n    relation_name = "temporal"\n'
+        "\n    def __init__(self, charm):\n        super().__init__(charm)",
+    ).replace(
+        "class Charm(paas_charm.flask.Charm):\n    custom_relations = [TemporalRelation]",
+        "class Child(Base):\n    pass\n\n\n"
+        "class Charm(paas_charm.flask.Charm):\n    custom_relations = [Base, Child]",
+    )
+    source = source.replace(
+        "class TemporalRelation(CustomRelation):", "class TemporalRelation(Base):"
+    )
+    analysis = run(tmp_path, source, {"temporal": {"interface": "temporal", "optional": True}})
+    overrides = [f for f in analysis.contract if "overrides __init__" in f]
+    assert len(overrides) == 1, analysis.contract
+    assert overrides[0].startswith("src/charm.py:")
+
+
+def test_inherited_ensure_ready_is_checked(tmp_path: Path) -> None:
+    source = GOOD_RELATION.replace(
+        "    def ensure_ready(self):",
+        "    def ensure_ready(self):\n        raise ValueError('nope')",
+    ).replace(
+        "class Charm(paas_charm.flask.Charm):\n    custom_relations = [TemporalRelation]",
+        "class Child(TemporalRelation):\n    pass\n\n\n"
+        "class Charm(paas_charm.flask.Charm):\n    custom_relations = [Child]",
+    )
+    analysis = run(tmp_path, source)
+    raises = [f for f in analysis.contract if "ensure_ready raises ValueError" in f]
+    assert len(raises) == 1, analysis.contract
+    assert "TemporalRelation.ensure_ready raises ValueError" in raises[0]

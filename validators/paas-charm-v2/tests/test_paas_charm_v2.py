@@ -11,6 +11,7 @@ from paas_charm_v2.check import (
     _pin_allows_only_v2,
     build_report,
     check_charm_base,
+    check_paas_charm_major,
     check_rock_base,
     check_uv_plugin,
     main,
@@ -819,3 +820,32 @@ def test_pins_allowing_other_majors_are_reported(tmp_path: Path, specifier: str)
     write_charm(tmp_path, pyproject=pyproject)
     violations = "\n".join(build_report(discover(tmp_path)).violations)
     assert "does not resolve to 2.x only" in violations
+
+
+def test_paas_charm_major_ignores_python_and_lock(tmp_path: Path) -> None:
+    directory = write_charm(
+        tmp_path,
+        pyproject=COMPLIANT_PYPROJECT.replace(">=3.14", ">=3.12"),
+    )
+    (directory / "uv.lock").write_text("")
+    charm = discover(tmp_path).charms[0]
+    assert check_paas_charm_major(charm, tmp_path) == []
+
+
+@pytest.mark.parametrize("pin", ["==1.11.3", ">=1,<3", ">=2"])
+def test_paas_charm_major_rejects_non_2x_pins(tmp_path: Path, pin: str) -> None:
+    write_charm(
+        tmp_path,
+        pyproject=COMPLIANT_PYPROJECT.replace("paas-charm>=2.0b1,<3", f"paas-charm{pin}"),
+    )
+    charm = discover(tmp_path).charms[0]
+    assert check_paas_charm_major(charm, tmp_path)
+
+
+def test_paas_charm_major_rejects_1x_lock(tmp_path: Path) -> None:
+    directory = write_charm(tmp_path)
+    (directory / "uv.lock").write_text(
+        'version = 1\n\n[[package]]\nname = "paas-charm"\nversion = "1.11.3"\n'
+    )
+    charm = discover(tmp_path).charms[0]
+    assert any("not 2.x" in v for v in check_paas_charm_major(charm, tmp_path))

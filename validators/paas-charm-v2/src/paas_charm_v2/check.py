@@ -41,6 +41,7 @@ CHECK_SLUGS = (
     "charm-base",
     "rock-base",
     "uv-plugin",
+    "paas-charm-major",
     "paas-charm-pin",
     "workload-container",
     "paas-config",
@@ -236,6 +237,40 @@ def _pin_allows_only_v2(specifier: str) -> bool:
                 return False
             has_upper_bound = True
     return has_lower_bound and has_upper_bound
+
+
+def check_paas_charm_major(charm: CharmProject, root: Path) -> list[str]:
+    """Return violations when the charm is not on paas-charm 2.x.
+
+    Only the major version is checked, so a 2.x charm that has not migrated its Python version
+    or lock is still eligible for checks that assume the 2.x line.
+    """
+    if charm.pyproject is None:
+        path = charm.directory / "requirements.txt"
+        if path.is_file() and re.search(
+            r"^\s*paas[-_]charm", path.read_text(encoding="utf-8", errors="replace"), re.MULTILINE
+        ):
+            return [
+                f"{_relative(path, root)}: paas-charm is pinned outside pyproject.toml, so the "
+                "charm is not on the 2.x uv contract; migrate first"
+            ]
+        return [f"{_relative(charm.directory, root)}: paas-charm is not declared in a 2.x pin"]
+    where = _relative(charm.directory / "pyproject.toml", root)
+    specifier = paas_charm_specifier(charm)
+    if specifier is None:
+        return [f"{where}: paas-charm is not pinned to 2.x"]
+    violations: list[str] = []
+    if not _pin_allows_only_v2(str(specifier)):
+        violations.append(
+            f"{where}: paas-charm pin {str(specifier)!r} does not resolve to 2.x only"
+        )
+    for version in locked_paas_charm_versions(charm):
+        if not _is_v2(version):
+            violations.append(
+                f"{_relative(find_uv_lock(charm) or charm.directory / 'uv.lock', root)}: "
+                f"paas-charm is locked to {version!r}, not 2.x"
+            )
+    return violations
 
 
 def check_paas_charm_pin(charm: CharmProject, root: Path) -> list[str]:
@@ -748,6 +783,7 @@ def build_report(project: Project) -> ProjectReport:
     if not project.charms:
         add("charm-base", "Charm base", [], "no charmcraft.yaml found")
         add("uv-plugin", "uv plugin", [], "no charmcraft.yaml found")
+        add("paas-charm-major", "paas-charm 2.x", [], "no charmcraft.yaml found")
         add("paas-charm-pin", "paas-charm 2.x pin", [], "no charmcraft.yaml found")
         add("workload-container", "Workload container", [], "no charmcraft.yaml found")
         add("paas-config", "paas-config.yaml", [], "no charmcraft.yaml found")
@@ -781,6 +817,11 @@ def build_report(project: Project) -> ProjectReport:
             "uv-plugin",
             "uv plugin",
             [v for c in project.charms for v in check_uv_plugin(c, root)],
+        )
+        add(
+            "paas-charm-major",
+            "paas-charm 2.x",
+            [v for c in project.charms for v in check_paas_charm_major(c, root)],
         )
         add(
             "paas-charm-pin",

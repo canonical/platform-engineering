@@ -73,6 +73,7 @@ _ENV_OVERRIDE = re.compile(r"def\s+_gen_environment\s*\(")
 class Remap:
     """One place where a generated environment variable is copied into another name."""
 
+    path: Path
     location: str
     destination: str | None
     source: str | None
@@ -102,7 +103,7 @@ def _shell_files(root: Path) -> list[Path]:
     ]
 
 
-def _scan_shell(text: str, where: str) -> list[Remap]:
+def _scan_shell(path: Path, text: str, where: str) -> list[Remap]:
     """Return remaps in shell text."""
     remaps = []
     for match in _SHELL_ASSIGNMENT.finditer(text):
@@ -110,10 +111,11 @@ def _scan_shell(text: str, where: str) -> list[Remap]:
             continue
         remaps.append(
             Remap(
-                f"{where}:{_line(text, match.start('dest'))}",
-                match["dest"],
-                match["src"],
-                match["default"],
+                path=path,
+                location=f"{where}:{_line(text, match.start('dest'))}",
+                destination=match["dest"],
+                source=match["src"],
+                default=match["default"],
             )
         )
     return remaps
@@ -124,11 +126,13 @@ def find_shell_remaps(project: Project) -> list[Remap]:
     remaps: list[Remap] = []
     for path in _shell_files(project.root):
         text = path.read_text(encoding="utf-8", errors="replace")
-        remaps += _scan_shell(text, _relative(path, project.root))
+        remaps += _scan_shell(path, text, _relative(path, project.root))
     for rock in project.rocks:
         path = rock.directory / "rockcraft.yaml"
         remaps += _scan_shell(
-            path.read_text(encoding="utf-8", errors="replace"), _relative(path, project.root)
+            path,
+            path.read_text(encoding="utf-8", errors="replace"),
+            _relative(path, project.root),
         )
     return remaps
 
@@ -147,10 +151,11 @@ def find_rock_environment_remaps(rock: RockProject, root: Path) -> list[Remap]:
             if match and match["src"] != name:
                 remaps.append(
                     Remap(
-                        f"{where}: services.{service}.environment.{name}",
-                        str(name),
-                        match["src"],
-                        match["default"],
+                        path=rock.directory / "rockcraft.yaml",
+                        location=f"{where}: services.{service}.environment.{name}",
+                        destination=str(name),
+                        source=match["src"],
+                        default=match["default"],
                     )
                 )
     return remaps
@@ -163,7 +168,14 @@ def find_charm_remaps(charm: CharmProject, root: Path) -> list[Remap]:
         text = source.read_text(encoding="utf-8", errors="replace")
         where = _relative(source, root)
         for match in _ENV_OVERRIDE.finditer(text):
-            remaps.append(Remap(f"{where}:{_line(text, match.start())}", None, None))
+            remaps.append(
+                Remap(
+                    path=source,
+                    location=f"{where}:{_line(text, match.start())}",
+                    destination=None,
+                    source=None,
+                )
+            )
         for match in re.finditer(r"^.*$", text, re.MULTILINE):
             assignment = _PYTHON_ASSIGNMENT.search(match.group())
             if assignment is None:
@@ -173,9 +185,10 @@ def find_charm_remaps(charm: CharmProject, root: Path) -> list[Remap]:
                 continue
             remaps.append(
                 Remap(
-                    f"{where}:{_line(text, match.start())}",
-                    assignment["dest"],
-                    origin["src"],
+                    path=source,
+                    location=f"{where}:{_line(text, match.start())}",
+                    destination=assignment["dest"],
+                    source=origin["src"],
                 )
             )
     return remaps
