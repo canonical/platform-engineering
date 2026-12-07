@@ -224,8 +224,10 @@ def test_charm_plugin_and_requirements_are_reported(tmp_path: Path) -> None:
     [
         ("==2.0", True),
         ("==2.0.*", True),
+        ("==2.0.1", True),
         (">=2,<3", True),
         (">=2.0b1,<3", True),
+        (">=2.0.1,<=2.5", True),
         ("~=2.0", True),
         ("==1.11.3", False),
         (">=1,<3", False),
@@ -323,6 +325,9 @@ def test_registered_custom_relation_passes(tmp_path: Path) -> None:
             class TemporalRelation(CustomRelation):
                 relation_name = "temporal-host-info"
 
+                def setup(self, on_change):
+                    self._framework_observe(self.charm.on.config_changed, on_change)
+
 
             class FlaskCharm(paas_charm.flask.Charm):
                 custom_relations = [TemporalRelation]
@@ -336,7 +341,8 @@ def test_undeclared_custom_relation_is_reported(tmp_path: Path) -> None:
     write_charm(
         tmp_path,
         src__charm_py=(
-            'class R(CustomRelation):\n    relation_name = "temporal"\n\ncustom_relations = [R]\n'
+            'class R(CustomRelation):\n    relation_name = "temporal"\n\n'
+            "class Charm(paas_charm.flask.Charm):\n    custom_relations = [R]\n"
         ),
     )
     report = build_report(discover(tmp_path))
@@ -440,7 +446,7 @@ def test_multiline_relation_observe_is_reported(tmp_path: Path) -> None:
             """),
     )
     report = build_report(discover(tmp_path))
-    assert any("relation event observed directly" in v for v in report.violations)
+    assert any("observes relation_changed directly" in v for v in report.violations)
 
 
 def test_removed_base_hook_override_is_reported(tmp_path: Path) -> None:
@@ -631,17 +637,17 @@ def test_missing_requires_python_is_reported(tmp_path: Path) -> None:
     assert "requires-python is missing" in violations
 
 
-@pytest.mark.parametrize("version", ["1.9.0", "2.0b2"])
+@pytest.mark.parametrize("version", ["1.9.0", "3.0.0"])
 def test_old_locked_paas_charm_is_reported(tmp_path: Path, version: str) -> None:
     directory = write_charm(tmp_path)
     (directory / "uv.lock").write_text(
         f'version = 1\n\n[[package]]\nname = "paas-charm"\nversion = "{version}"\n'
     )
     violations = "\n".join(build_report(discover(tmp_path)).violations)
-    assert f"locked to {version!r}" in violations
+    assert f"locked to {version!r}, expected a 2.x release" in violations
 
 
-@pytest.mark.parametrize("version", ["2.0b3", "2.0.0"])
+@pytest.mark.parametrize("version", ["2.0b1", "2.0b3", "2.0.0", "2.1.0"])
 def test_locked_paas_charm_2x_passes(tmp_path: Path, version: str) -> None:
     directory = write_charm(tmp_path)
     (directory / "uv.lock").write_text(
@@ -699,7 +705,7 @@ def test_relation_observer_next_to_custom_relations_is_reported(tmp_path: Path) 
             """),
     )
     violations = "\n".join(build_report(discover(tmp_path)).violations)
-    assert "relation event observed directly" in violations
+    assert "observes relation_changed directly" in violations
 
 
 def test_workflow_requirements_reference_is_reported(tmp_path: Path) -> None:
@@ -745,3 +751,71 @@ def test_paas_config_mapping_must_match_option_type() -> None:
     )
     assert "token is a secret option" in violations
     assert "level is a string option" in violations
+
+
+def test_env_templates_pass() -> None:
+    config = {
+        "env": {
+            "DATABASE_URL": "{{ relations.postgresql.connect_string }}",
+            "PUBLIC_URL": "{{ app.base_url }}",
+            "LOG_LEVEL": "{{ config['log-level'] | default('info') }}",
+            "API_TOKEN": "{{ config.creds.token }}",
+            "PRICE_LABEL": "costs $5",
+        }
+    }
+    violations = check_paas_config(
+        config,
+        "flask",
+        {"log-level": "string", "creds": "secret"},
+        endpoints={"postgresql", "ingress", "peers"},
+    )
+    assert violations == []
+
+
+@pytest.mark.parametrize(
+    ("template", "expected"),
+    [
+        ("{{ relations.postgresql.bogus }}", "unknown built-in relation field"),
+        ("{{ relations.redis.url }}", "unknown relation endpoint"),
+        ("{{ config.missing }}", "unknown charm configuration option"),
+        ("{{ config.creds }}", "require one content key"),
+        ("{{ config['log-level'].x }}", "only secret options can be indexed"),
+        ("{{ app.secret }}", "unknown application field"),
+        ("{{ env.HOME }}", "unknown namespace"),
+        ("{{ app.name | upper }}", "default('literal string')"),
+        ("{% if app.name %}x{% endif %}", "only Jinja output expressions"),
+        ("{{ app.name", "env.X"),
+    ],
+)
+def test_invalid_env_templates(template: str, expected: str) -> None:
+    violations = check_paas_config(
+        {"env": {"X": template}},
+        "flask",
+        {"log-level": "string", "creds": "secret"},
+        endpoints={"postgresql", "ingress", "peers"},
+    )
+    assert any(expected in violation for violation in violations), violations
+
+
+def test_env_templates_checked_in_report(tmp_path: Path) -> None:
+    write_charm(
+        tmp_path,
+        paas_config=COMPLIANT_PAAS_CONFIG + 'env:\n  DATABASE_URL: "{{ relations.mysql.uris }}"\n',
+    )
+    violations = "\n".join(build_report(discover(tmp_path)).violations)
+    assert "env.DATABASE_URL: relations.mysql.uris: unknown relation endpoint" in violations
+
+
+@pytest.mark.parametrize("specifier", [">=2,<3", "==2.*", ">=2.0b1,<3"])
+def test_two_x_pins_pass(tmp_path: Path, specifier: str) -> None:
+    pyproject = COMPLIANT_PYPROJECT.replace("paas-charm>=2.0b1,<3", f"paas-charm{specifier}")
+    write_charm(tmp_path, pyproject=pyproject)
+    assert build_report(discover(tmp_path)).violations == []
+
+
+@pytest.mark.parametrize("specifier", [">=1,<3", ">=2", "<3", ">=3,<4"])
+def test_pins_allowing_other_majors_are_reported(tmp_path: Path, specifier: str) -> None:
+    pyproject = COMPLIANT_PYPROJECT.replace("paas-charm>=2.0b1,<3", f"paas-charm{specifier}")
+    write_charm(tmp_path, pyproject=pyproject)
+    violations = "\n".join(build_report(discover(tmp_path)).violations)
+    assert "does not resolve to 2.x only" in violations

@@ -15,9 +15,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from packaging.specifiers import SpecifierSet
-from packaging.version import InvalidVersion
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.version import InvalidVersion, Version
 
+from paas_charm_v2.custom_relations import Analysis, analyse
 from paas_charm_v2.paas_config import check_paas_config
 from paas_charm_v2.project import (
     RENAMED_CONTAINER_FRAMEWORKS,
@@ -246,7 +247,8 @@ def check_paas_charm_pin(charm: CharmProject, root: Path) -> list[str]:
             if re.search(r"^\s*paas[-_]charm", text, re.MULTILINE):
                 return [
                     f"{_relative(path, root)}: paas-charm is pinned in requirements.txt; "
-                    'declare "paas-charm>=2.0b3,<3" in pyproject.toml instead'
+                    'declare a 2.x pin such as "paas-charm>=2.0b3,<3" in pyproject.toml '
+                    "instead"
                 ]
         return []
     where = _relative(charm.directory / "pyproject.toml", root)
@@ -262,13 +264,13 @@ def check_paas_charm_pin(charm: CharmProject, root: Path) -> list[str]:
         specifier = re.sub(r"^\[[^\]]*\]", "", text[name_match.end() :].strip()).strip()
         if not specifier:
             violations.append(
-                f"{where}: paas-charm is unpinned; require 2.x "
-                '(for example "paas-charm>=2.0b3,<3")'
+                f"{where}: paas-charm is unpinned; require 2.x only "
+                '(for example "paas-charm>=2.0b3,<3", ">=2,<3" or "==2.*")'
             )
         elif not _pin_allows_only_v2(specifier):
             violations.append(
-                f"{where}: paas-charm pin {specifier!r} does not resolve to 2.x only "
-                '(use ">=2.0b3,<3")'
+                f"{where}: paas-charm pin {specifier!r} does not resolve to 2.x only; "
+                'exclude 1.x and 3.x (use ">=2,<3" or "==2.*")'
             )
     if found is None:
         violations.append(f"{where}: project.dependencies does not declare paas-charm")
@@ -302,15 +304,52 @@ def _check_locked_paas_charm(charm: CharmProject, root: Path) -> list[str]:
         if name != "paas-charm":
             continue
         version = str(package.get("version", ""))
-        try:
-            supported = SpecifierSet(">=2.0b3,<3").contains(version, prereleases=True)
-        except InvalidVersion:
-            supported = False
-        if not supported:
+        if not _is_v2(version):
             violations.append(
-                f"{where}: paas-charm is locked to {version!r}, expected >=2.0b3,<3; run `uv lock`"
+                f"{where}: paas-charm is locked to {version!r}, expected a 2.x release; "
+                "run `uv lock`"
             )
     return violations
+
+
+def _is_v2(version: str) -> bool:
+    """True if ``version`` is a 2.x release, including 2.0 pre-releases."""
+    try:
+        return Version(version).major == 2
+    except InvalidVersion:
+        return False
+
+
+def paas_charm_specifier(charm: CharmProject) -> SpecifierSet | None:
+    """Return the declared paas-charm specifier, or None when it is absent or unpinned."""
+    dependencies = (charm.pyproject or {}).get("project", {}).get("dependencies") or []
+    for dependency in dependencies:
+        text = str(dependency)
+        name_match = re.match(r"^[A-Za-z0-9._-]+", text)
+        if name_match is None or name_match.group().lower().replace("_", "-") != "paas-charm":
+            continue
+        specifier = re.sub(r"^\[[^\]]*\]", "", text[name_match.end() :].strip()).strip()
+        try:
+            return SpecifierSet(specifier) if specifier else None
+        except InvalidSpecifier:
+            return None
+    return None
+
+
+def locked_paas_charm_versions(charm: CharmProject) -> list[str]:
+    """Return the paas-charm versions recorded in the charm's uv.lock."""
+    lock_path = find_uv_lock(charm)
+    if lock_path is None:
+        return []
+    try:
+        lock = tomllib.loads(lock_path.read_text(encoding="utf-8", errors="replace"))
+    except tomllib.TOMLDecodeError:
+        return []
+    return [
+        str(package.get("version", ""))
+        for package in lock.get("package") or []
+        if str((package or {}).get("name", "")).lower().replace("_", "-") == "paas-charm"
+    ]
 
 
 def _requires_python_314(specifier: str) -> bool:
@@ -388,45 +427,43 @@ def check_rock_workload(rock: RockProject, root: Path) -> list[str]:
     return violations
 
 
+def analyse_custom_relations(charm: CharmProject, root: Path) -> Analysis:
+    """Return the custom relation contract analysis of a charm."""
+    return analyse(
+        charm.charm_sources,
+        charm.charmcraft.get("requires") or {},
+        BUILT_IN_ENDPOINTS | charm.oauth_endpoints,
+        root,
+        charm.directory / "charmcraft.yaml",
+    )
+
+
 def check_custom_relations(charm: CharmProject, root: Path) -> list[str]:
-    """Return violations for hand-coded relation handling in the charm source."""
-    violations: list[str] = []
+    """Return violations of the paas_charm.relations.CustomRelation contract."""
+    where = _relative(charm.directory / "charmcraft.yaml", root)
+    analysis = analyse_custom_relations(charm, root)
+    violations = list(analysis.contract)
     requires = charm.charmcraft.get("requires") or {}
     custom_endpoints = set(requires) - BUILT_IN_ENDPOINTS - charm.oauth_endpoints
-    registered: set[str] = set()
-    hand_coded: list[str] = []
     for source in charm.charm_sources:
-        text = source.read_text(encoding="utf-8", errors="replace")
-        where = _relative(source, root)
-        registered |= set(re.findall(r"relation_name\s*=\s*[\"']([^\"']+)[\"']", text))
-        for match in re.finditer(
-            r"\.observe\(\s*[^)]*relation_(created|joined|changed|departed|broken)", text
-        ):
-            line_number = text.count("\n", 0, match.start()) + 1
-            hand_coded.append(
-                f"{where}:{line_number}: relation event observed directly; move this "
-                "integration into a paas_charm.relations.CustomRelation subclass"
-            )
-        if "paas_app_charmer" in text:
+        if "paas_app_charmer" in source.read_text(encoding="utf-8", errors="replace"):
             violations.append(
-                f"{where}: the paas_app_charmer import path was removed; import paas_charm"
+                f"{_relative(source, root)}: the paas_app_charmer import path was removed; "
+                "import paas_charm"
             )
-    violations += hand_coded
-    for endpoint in sorted(custom_endpoints - registered):
+    for endpoint in sorted(custom_endpoints - analysis.relation_names - {"redis"}):
         violations.append(
-            f"{_relative(charm.directory / 'charmcraft.yaml', root)}: requires.{endpoint} is not "
-            "a built-in relation and no CustomRelation declares it "
-            f'(relation_name = "{endpoint}")'
+            f"{where}: requires.{endpoint} is not a built-in relation and no registered "
+            f'CustomRelation declares it (relation_name = "{endpoint}")'
         )
-    for endpoint in sorted(registered - set(requires)):
+    for endpoint in sorted(analysis.relation_names - set(requires)):
         violations.append(
-            f"{_relative(charm.directory / 'charmcraft.yaml', root)}: CustomRelation "
-            f"{endpoint!r} is not declared under requires; the charm aborts at startup"
+            f"{where}: CustomRelation {endpoint!r} is not declared under requires; the charm "
+            "aborts at startup"
         )
     if "redis" in requires:
         violations.append(
-            f"{_relative(charm.directory / 'charmcraft.yaml', root)}: the redis relation is "
-            "replaced by valkey (REDIS_DB_* becomes VALKEY_DB_*)"
+            f"{where}: the redis relation is replaced by valkey (REDIS_DB_* becomes VALKEY_DB_*)"
         )
     return violations
 
@@ -645,6 +682,56 @@ def check_upgrade_docs(project: Project) -> list[str]:
     return violations
 
 
+def check_paas_config_files(project: Project, validate_env: bool = True) -> list[str]:
+    """Return violations for every charm's ``paas-config.yaml``.
+
+    ``validate_env`` is False when the caller reports ``env`` findings separately.
+    """
+    root = project.root
+    framework = project.framework
+    paas_config_violations: list[str] = []
+    for charm in project.charms:
+        prefix = _relative(charm.directory, root)
+        where = "paas-config.yaml" if prefix in ("", ".") else f"{prefix}/paas-config.yaml"
+        if not charm.has_paas_config_file:
+            paas_config_violations.append(
+                f"{where}: missing; add it next to charmcraft.yaml and set port, "
+                "metrics-port and metrics-path, using the framework defaults when the app "
+                "does not override them"
+            )
+            continue
+        if charm.paas_config is None:
+            continue
+        paas_config_violations += [
+            f"{where}: missing required key {key!r}; set it explicitly, using the "
+            "framework default when the app does not override it"
+            for key in REQUIRED_PAAS_CONFIG_KEYS
+            if key not in charm.paas_config
+        ]
+        options = (charm.charmcraft.get("config") or {}).get("options") or {}
+        option_types = {
+            str(name): (body or {}).get("type") if isinstance(body, dict) else None
+            for name, body in options.items()
+        }
+        endpoints = {
+            str(name)
+            for section in ("requires", "provides", "peers")
+            for name in (charm.charmcraft.get(section) or {})
+        } | {"ingress", "peers"}
+        paas_config_violations += [
+            f"{prefix}/{violation}" if prefix not in ("", ".") else violation
+            for violation in check_paas_config(
+                charm.paas_config,
+                charm.framework or framework,
+                option_types,
+                charm.oauth_endpoints,
+                endpoints,
+                validate_env,
+            )
+        ]
+    return paas_config_violations
+
+
 def build_report(project: Project) -> ProjectReport:
     """Run every check against a discovered project."""
     root = project.root
@@ -715,40 +802,7 @@ def build_report(project: Project) -> ProjectReport:
             "Charm contract",
             [v for c in project.charms for v in check_charm_contract(c, root)],
         )
-        paas_config_violations: list[str] = []
-        for charm in project.charms:
-            prefix = _relative(charm.directory, root)
-            where = "paas-config.yaml" if prefix in ("", ".") else f"{prefix}/paas-config.yaml"
-            if not charm.has_paas_config_file:
-                paas_config_violations.append(
-                    f"{where}: missing; add it next to charmcraft.yaml and set port, "
-                    "metrics-port and metrics-path, using the framework defaults when the app "
-                    "does not override them"
-                )
-                continue
-            if charm.paas_config is None:
-                continue
-            paas_config_violations += [
-                f"{where}: missing required key {key!r}; set it explicitly, using the "
-                "framework default when the app does not override it"
-                for key in REQUIRED_PAAS_CONFIG_KEYS
-                if key not in charm.paas_config
-            ]
-            options = (charm.charmcraft.get("config") or {}).get("options") or {}
-            option_types = {
-                str(name): (body or {}).get("type") if isinstance(body, dict) else None
-                for name, body in options.items()
-            }
-            paas_config_violations += [
-                f"{prefix}/{violation}" if prefix not in ("", ".") else violation
-                for violation in check_paas_config(
-                    charm.paas_config,
-                    charm.framework or framework,
-                    option_types,
-                    charm.oauth_endpoints,
-                )
-            ]
-        add("paas-config", "paas-config.yaml", paas_config_violations)
+        add("paas-config", "paas-config.yaml", check_paas_config_files(project))
 
     if not project.rocks:
         add("rock-base", "Rock base", [], "no rockcraft.yaml found")
