@@ -17,6 +17,7 @@ from typing import Any
 
 from paas_charm_v2.check import (
     analyse_custom_relations,
+    charm_template_endpoints,
     check_charm_base,
     check_custom_relations,
     check_paas_charm_pin,
@@ -170,14 +171,9 @@ def check_env_templates_check(charm: CharmProject, root: Path) -> list[str]:
         str(name): (body or {}).get("type") if isinstance(body, dict) else None
         for name, body in options.items()
     }
-    endpoints = {
-        str(name)
-        for section in ("requires", "provides", "peers")
-        for name in (charm.charmcraft.get(section) or {})
-    } | {"ingress", "peers"}
     findings += [
         f"{prefix}/{violation}" if prefix not in ("", ".") else violation
-        for violation in check_env_templates(env, option_types, endpoints, charm.oauth_endpoints)
+        for violation in check_env_templates(env, option_types, charm_template_endpoints(charm))
     ]
     return findings
 

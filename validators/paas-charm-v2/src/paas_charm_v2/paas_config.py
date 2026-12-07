@@ -28,9 +28,9 @@ TOP_LEVEL_KEYS = frozenset(
     }
 )
 
-# Template fields exposed by built-in relations in paas-charm 2.0b4. Relations whose data model
-# comes from an interface library (openfga, saml, smtp, http-proxy) are not listed: their field
-# names follow the library and only appear in the reference documentation.
+# Template fields exposed by built-in relations in paas-charm 2.0b4, mirroring
+# ``paas_charm.template_context.template_endpoints``. Relations wrapped from an interface library
+# expose that library's model fields, which cannot be checked statically.
 DATABASE_FIELDS = frozenset(
     {
         "uris",
@@ -88,6 +88,7 @@ OAUTH_TEMPLATE_FIELDS = frozenset(
         "user_name_attribute",
     }
 )
+INTERFACE_BACKED_TEMPLATE_ENDPOINTS = frozenset({"openfga", "smtp", "saml", "http-proxy"})
 APP_TEMPLATE_FIELDS = frozenset({"name", "base_url", "port"})
 
 # Structured framework logging is only implemented for the Gunicorn/Uvicorn frameworks.
@@ -299,10 +300,14 @@ def parse_env_template(source: str) -> list[tuple[str, ...]]:
 def _env_reference_error(
     path: tuple[str, ...],
     declared_options: Mapping[str, str | None] | None,
-    endpoints: set[str] | None,
-    oauth_endpoints: set[str] | None,
+    endpoints: Mapping[str, frozenset[str] | None] | None,
 ) -> str | None:
-    """Return why a template reference is invalid, or None."""
+    """Return why a template reference is invalid, or None.
+
+    ``endpoints`` maps every endpoint available to templates to its known fields, or None when
+    they come from an interface library. A declared endpoint with no fields is a relation whose
+    data paas-charm does not expose to templates.
+    """
     match path:
         case ("app", field):
             return None if field in APP_TEMPLATE_FIELDS else "unknown application field"
@@ -315,13 +320,16 @@ def _env_reference_error(
                 return None if len(keys) == 1 else "secret options require one content key"
             return "only secret options can be indexed" if keys else None
         case ("relations", endpoint, field):
-            if endpoints is not None and endpoint not in endpoints:
+            if endpoints is None:
+                return None
+            if endpoint not in endpoints:
                 return "unknown relation endpoint"
-            if oauth_endpoints and endpoint in oauth_endpoints:
-                fields = OAUTH_TEMPLATE_FIELDS
-            else:
-                fields = BUILT_IN_TEMPLATE_FIELDS.get(endpoint)
-            if fields is not None and field not in fields:
+            fields = endpoints[endpoint]
+            if fields is None:
+                return None
+            if not fields:
+                return "relation does not expose template fields"
+            if field not in fields:
                 return "unknown built-in relation field"
             return None
         case _:
@@ -331,18 +339,16 @@ def _env_reference_error(
 def check_env_templates(
     section: Any,
     declared_options: Mapping[str, str | None] | None = None,
-    endpoints: set[str] | None = None,
-    oauth_endpoints: set[str] | None = None,
+    endpoints: Mapping[str, frozenset[str] | None] | None = None,
 ) -> list[str]:
     """Return violations for the ``env`` templates added in paas-charm 2.0b4."""
-    return _check_env(section, declared_options, endpoints, oauth_endpoints)
+    return _check_env(section, declared_options, endpoints)
 
 
 def _check_env(
     section: Any,
     declared_options: Mapping[str, str | None] | None,
-    endpoints: set[str] | None,
-    oauth_endpoints: set[str] | None,
+    endpoints: Mapping[str, frozenset[str] | None] | None,
 ) -> list[str]:
     """Return violations for the ``env`` templates added in paas-charm 2.0b4."""
     if not isinstance(section, dict):
@@ -362,7 +368,7 @@ def _check_env(
             violations.append(f"{where}: {exc}")
             continue
         for path in paths:
-            error = _env_reference_error(path, declared_options, endpoints, oauth_endpoints)
+            error = _env_reference_error(path, declared_options, endpoints)
             if error:
                 violations.append(f"{where}: {'.'.join(path)}: {error}")
     return violations
@@ -373,7 +379,7 @@ def check_paas_config(
     framework: str | None = None,
     declared_options: Mapping[str, str | None] | None = None,
     oauth_endpoints: set[str] | None = None,
-    endpoints: set[str] | None = None,
+    endpoints: Mapping[str, frozenset[str] | None] | None = None,
     validate_env: bool = True,
 ) -> list[str]:
     """Return violations for a parsed ``paas-config.yaml`` document.
@@ -407,5 +413,5 @@ def check_paas_config(
     if "relations" in config:
         violations += _check_relations(config["relations"], oauth_endpoints)
     if validate_env and "env" in config:
-        violations += _check_env(config["env"], declared_options, endpoints, oauth_endpoints)
+        violations += _check_env(config["env"], declared_options, endpoints)
     return violations

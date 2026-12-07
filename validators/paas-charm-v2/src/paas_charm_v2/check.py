@@ -19,7 +19,12 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 
 from paas_charm_v2.custom_relations import Analysis, analyse
-from paas_charm_v2.paas_config import check_paas_config
+from paas_charm_v2.paas_config import (
+    BUILT_IN_TEMPLATE_FIELDS,
+    INTERFACE_BACKED_TEMPLATE_ENDPOINTS,
+    OAUTH_TEMPLATE_FIELDS,
+    check_paas_config,
+)
 from paas_charm_v2.project import (
     RENAMED_CONTAINER_FRAMEWORKS,
     SKIPPED_DIRECTORIES,
@@ -236,7 +241,23 @@ def _pin_allows_only_v2(specifier: str) -> bool:
             if value > limit:
                 return False
             has_upper_bound = True
-    return has_lower_bound and has_upper_bound
+    if not (has_lower_bound and has_upper_bound):
+        return False
+    return _admits_a_2x_release(specifier)
+
+
+def _admits_a_2x_release(specifier: str) -> bool:
+    """True if the specifier admits at least one 2.x release, so bounds are satisfiable."""
+    versions = {"2.0b1", "2.0", "2.1", "2.9.9"}
+    for clause in specifier.split(","):
+        match = _CLAUSE.match(clause.strip())
+        if match is not None:
+            versions.add(match.group(2))
+    try:
+        parsed = SpecifierSet(specifier)
+    except InvalidSpecifier:
+        return False
+    return any(parsed.contains(version, prereleases=True) for version in versions)
 
 
 def check_paas_charm_major(charm: CharmProject, root: Path) -> list[str]:
@@ -285,7 +306,10 @@ def check_paas_charm_pin(charm: CharmProject, root: Path) -> list[str]:
                     'declare a 2.x pin such as "paas-charm>=2.0b3,<3" in pyproject.toml '
                     "instead"
                 ]
-        return []
+        return [
+            f"{_relative(charm.directory, root)}: paas-charm is not declared; add a 2.x pin "
+            'such as "paas-charm>=2.0b3,<3" to project.dependencies in pyproject.toml'
+        ]
     where = _relative(charm.directory / "pyproject.toml", root)
     dependencies = (charm.pyproject.get("project") or {}).get("dependencies") or []
     violations: list[str] = []
@@ -543,6 +567,14 @@ def check_charm_contract(charm: CharmProject, root: Path) -> list[str]:
     return violations
 
 
+# Endpoints the Charmcraft framework extensions merge into the metadata at expand time
+# (see ``charmcraft/extensions/app.py``), so a template may reference them even though the
+# authored charmcraft.yaml does not declare them.
+EXTENSION_TEMPLATE_ENDPOINTS: dict[str, frozenset[str]] = {
+    "ingress": frozenset({"url"}),
+    "peers": frozenset({"fqdns"}),
+}
+
 REMOVED_HOOKS = ("_on_config_changed", "_on_pebble_ready")
 
 # Files that commonly install the charm's requirements or exclude files from checks.
@@ -717,6 +749,40 @@ def check_upgrade_docs(project: Project) -> list[str]:
     return violations
 
 
+def uses_framework_extension(charm: CharmProject) -> bool:
+    """Return whether a Charmcraft framework extension provides the charm metadata."""
+    extensions = charm.charmcraft.get("extensions") or []
+    return any(str(name).endswith("-framework") for name in extensions)
+
+
+def charm_template_endpoints(
+    charm: CharmProject,
+) -> dict[str, frozenset[str] | None]:
+    """Return the endpoints available to ``paas-config.yaml`` env templates.
+
+    Keys are endpoint names. A value of ``None`` means the fields come from an interface
+    library and cannot be checked statically; an empty set means paas-charm exposes no template
+    fields for the endpoint. Endpoints absent from the mapping are rejected.
+    """
+    endpoints: dict[str, frozenset[str] | None] = {}
+    for section in ("requires", "peers"):
+        for name in charm.charmcraft.get(section) or {}:
+            endpoint = str(name)
+            if endpoint in charm.oauth_endpoints:
+                endpoints[endpoint] = OAUTH_TEMPLATE_FIELDS
+            elif endpoint in BUILT_IN_TEMPLATE_FIELDS:
+                endpoints[endpoint] = BUILT_IN_TEMPLATE_FIELDS[endpoint]
+            elif endpoint in INTERFACE_BACKED_TEMPLATE_ENDPOINTS:
+                endpoints[endpoint] = None
+            else:
+                # A declared custom relation: paas-charm does not expose its data to templates.
+                endpoints[endpoint] = frozenset()
+    if uses_framework_extension(charm):
+        for name, fields in EXTENSION_TEMPLATE_ENDPOINTS.items():
+            endpoints.setdefault(name, fields)
+    return endpoints
+
+
 def check_paas_config_files(project: Project, validate_env: bool = True) -> list[str]:
     """Return violations for every charm's ``paas-config.yaml``.
 
@@ -748,11 +814,7 @@ def check_paas_config_files(project: Project, validate_env: bool = True) -> list
             str(name): (body or {}).get("type") if isinstance(body, dict) else None
             for name, body in options.items()
         }
-        endpoints = {
-            str(name)
-            for section in ("requires", "provides", "peers")
-            for name in (charm.charmcraft.get(section) or {})
-        } | {"ingress", "peers"}
+        endpoints = charm_template_endpoints(charm)
         paas_config_violations += [
             f"{prefix}/{violation}" if prefix not in ("", ".") else violation
             for violation in check_paas_config(

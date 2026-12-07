@@ -287,3 +287,60 @@ def test_inherited_ensure_ready_is_checked(tmp_path: Path) -> None:
     raises = [f for f in analysis.contract if "ensure_ready raises ValueError" in f]
     assert len(raises) == 1, analysis.contract
     assert "TemporalRelation.ensure_ready raises ValueError" in raises[0]
+
+
+def test_positional_only_on_change_does_not_count(tmp_path: Path) -> None:
+    source = GOOD_RELATION.replace(
+        "    def setup(self, on_change):", "    def setup(self, on_change, /):"
+    )
+    analysis = run(tmp_path, source)
+    assert any("does not accept the on_change keyword" in f for f in analysis.contract)
+
+
+def test_dynamic_registration_only_exempts_its_own_file(tmp_path: Path) -> None:
+    charm_source = textwrap.dedent(
+        """
+        from paas_charm.relations import CustomRelation
+
+        from relations import Stray
+
+
+        class Charm(paas_charm.flask.Charm):
+            custom_relations = RELATIONS
+        """
+    )
+    stray = textwrap.dedent(
+        """
+        from paas_charm.relations import CustomRelation
+
+
+        class Stray(CustomRelation):
+            relation_name = "stray"
+
+            def setup(self, on_change):
+                self._framework_observe(self.charm.on.config_changed, on_change)
+        """
+    )
+    (tmp_path / "src").mkdir(parents=True)
+    (tmp_path / "src" / "charm.py").write_text(charm_source)
+    (tmp_path / "src" / "relations.py").write_text(stray)
+    analysis = analyse(
+        (tmp_path / "src" / "charm.py", tmp_path / "src" / "relations.py"),
+        {"stray": {"interface": "stray", "optional": True}},
+        BUILT_IN_ENDPOINTS,
+        tmp_path,
+        tmp_path / "charmcraft.yaml",
+    )
+    assert any("Stray is a CustomRelation but is not listed" in f for f in analysis.contract)
+
+
+def test_dynamic_registration_names_count_as_registered(tmp_path: Path) -> None:
+    source = GOOD_RELATION.replace(
+        "custom_relations = [TemporalRelation]",
+        "custom_relations = Base.custom_relations + [TemporalRelation]",
+    ).replace(
+        "class Charm(paas_charm.flask.Charm):",
+        "class Base:\n    custom_relations = []\n\n\nclass Charm(paas_charm.flask.Charm):",
+    )
+    analysis = run(tmp_path, source)
+    assert analysis.contract == []

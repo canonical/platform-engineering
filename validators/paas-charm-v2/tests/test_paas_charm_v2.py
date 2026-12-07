@@ -10,13 +10,14 @@ import pytest
 from paas_charm_v2.check import (
     _pin_allows_only_v2,
     build_report,
+    charm_template_endpoints,
     check_charm_base,
     check_paas_charm_major,
     check_rock_base,
     check_uv_plugin,
     main,
 )
-from paas_charm_v2.paas_config import check_paas_config
+from paas_charm_v2.paas_config import BUILT_IN_TEMPLATE_FIELDS, check_paas_config
 from paas_charm_v2.project import discover
 
 COMPLIANT_CHARMCRAFT = """\
@@ -67,6 +68,14 @@ port: 8000
 metrics-port: 9102
 metrics-path: /metrics
 """
+
+ENDPOINTS = {
+    "postgresql": BUILT_IN_TEMPLATE_FIELDS["postgresql"],
+    "ingress": frozenset({"url"}),
+    "peers": frozenset({"fqdns"}),
+    "billing": frozenset(),
+    "smtp": None,
+}
 
 COMPLIANT_ROCKCRAFT = """\
 name: flask-app
@@ -768,7 +777,7 @@ def test_env_templates_pass() -> None:
         config,
         "flask",
         {"log-level": "string", "creds": "secret"},
-        endpoints={"postgresql", "ingress", "peers"},
+        endpoints=ENDPOINTS,
     )
     assert violations == []
 
@@ -793,7 +802,7 @@ def test_invalid_env_templates(template: str, expected: str) -> None:
         {"env": {"X": template}},
         "flask",
         {"log-level": "string", "creds": "secret"},
-        endpoints={"postgresql", "ingress", "peers"},
+        endpoints=ENDPOINTS,
     )
     assert any(expected in violation for violation in violations), violations
 
@@ -849,3 +858,65 @@ def test_paas_charm_major_rejects_1x_lock(tmp_path: Path) -> None:
     )
     charm = discover(tmp_path).charms[0]
     assert any("not 2.x" in v for v in check_paas_charm_major(charm, tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("template", "expected"),
+    [
+        ("{{ relations.billing.anything }}", "does not expose template fields"),
+        ("{{ relations.unknown.url }}", "unknown relation endpoint"),
+        ("{{ relations.smtp.anything }}", None),
+        ("{{ relations.ingress.url }}", None),
+    ],
+)
+def test_env_endpoint_field_rules(template: str, expected: str | None) -> None:
+    violations = check_paas_config(
+        {"env": {"X": template}}, "flask", {"log-level": "string"}, endpoints=ENDPOINTS
+    )
+    if expected is None:
+        assert violations == []
+    else:
+        assert any(expected in violation for violation in violations), violations
+
+
+def test_charm_template_endpoints_includes_extension_endpoints(tmp_path: Path) -> None:
+    write_charm(tmp_path)
+    charm = discover(tmp_path).charms[0]
+    endpoints = charm_template_endpoints(charm)
+    assert endpoints["ingress"] == frozenset({"url"})
+    assert endpoints["peers"] == frozenset({"fqdns"})
+    assert endpoints["postgresql"] == BUILT_IN_TEMPLATE_FIELDS["postgresql"]
+
+
+def test_charm_template_endpoints_without_extension(tmp_path: Path) -> None:
+    write_charm(
+        tmp_path,
+        charmcraft=COMPLIANT_CHARMCRAFT.replace("extensions:\n  - flask-framework\n", ""),
+    )
+    endpoints = charm_template_endpoints(discover(tmp_path).charms[0])
+    assert "ingress" not in endpoints
+
+
+def test_custom_relation_endpoint_has_no_template_fields(tmp_path: Path) -> None:
+    write_charm(
+        tmp_path,
+        COMPLIANT_CHARMCRAFT.replace(
+            "  postgresql:\n    interface: postgresql_client\n    optional: true\n",
+            "  postgresql:\n    interface: postgresql_client\n    optional: true\n"
+            "  billing:\n    interface: billing\n    optional: true\n",
+        ),
+    )
+    endpoints = charm_template_endpoints(discover(tmp_path).charms[0])
+    assert endpoints["billing"] == frozenset()
+
+
+@pytest.mark.parametrize("specifier", [">=2,<2", ">2,<=2", "==2.0,!=2.0"])
+def test_unsatisfiable_pins_are_rejected(specifier: str) -> None:
+    assert not _pin_allows_only_v2(specifier)
+
+
+def test_missing_paas_charm_declaration_is_reported(tmp_path: Path) -> None:
+    directory = write_charm(tmp_path)
+    (directory / "pyproject.toml").unlink()
+    violations = "\n".join(build_report(discover(tmp_path)).violations)
+    assert "paas-charm is not declared" in violations

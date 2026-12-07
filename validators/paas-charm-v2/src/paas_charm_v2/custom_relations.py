@@ -62,7 +62,8 @@ class Analysis:
     contract: list[str] = field(default_factory=list)
     practices: list[str] = field(default_factory=list)
     relation_names: set[str] = field(default_factory=set)
-    dynamic_registration: bool = False
+    dynamic_paths: set[Path] = field(default_factory=set)
+    dynamic_names: set[str] = field(default_factory=set)
 
 
 def _name(node: ast.expr) -> str | None:
@@ -171,9 +172,12 @@ def _inherited_method(
 
 
 def _accepts_on_change(function: ast.FunctionDef) -> bool:
-    """Return whether the method accepts the ``on_change`` keyword the framework passes."""
+    """Return whether the method accepts the ``on_change`` keyword the framework passes.
+
+    Positional-only parameters cannot satisfy a keyword call, so they do not count.
+    """
     args = function.args
-    names = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+    names = {a.arg for a in (*args.args, *args.kwonlyargs)}
     return "on_change" in names or args.kwarg is not None
 
 
@@ -206,11 +210,17 @@ def _registrations(
             charms.append(info)
             elements = _list_elements(item.value)
             if elements is None:
-                analysis.dynamic_registration = True
+                analysis.dynamic_paths.add(info.path)
                 analysis.practices.append(
                     f"{where(info.path, item.lineno)}: custom_relations is built dynamically; "
                     "list the CustomRelation classes literally so they can be checked"
                 )
+                # Best effort: names referenced by the expression are still registered.
+                for node in ast.walk(item.value):
+                    if isinstance(node, ast.Name):
+                        analysis.dynamic_names.add(node.id)
+                    elif isinstance(node, ast.Attribute):
+                        analysis.dynamic_names.add(node.attr)
                 continue
             for element in elements:
                 if isinstance(element, ast.Call):
@@ -488,10 +498,10 @@ def analyse(
     for name in sorted(relation_classes):
         info = classes[name]
         location = where(info.path, info.node.lineno)
-        if name not in registered:
+        if name not in registered | analysis.dynamic_names:
             if name in extended:
                 continue
-            if not analysis.dynamic_registration:
+            if info.path not in analysis.dynamic_paths:
                 analysis.contract.append(
                     f"{location}: {name} is a CustomRelation but is not listed in the charm's "
                     "custom_relations, so paas-charm never sets it up"
