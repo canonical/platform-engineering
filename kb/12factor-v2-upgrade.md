@@ -14,6 +14,7 @@ Authoritative upstream sources:
 - [`paas-charm` 2.0 release notes](https://documentation.ubuntu.com/paas-charm/latest/release-notes/)
 - [How to upgrade](https://documentation.ubuntu.com/paas-charm/latest/how-to/upgrade/)
 - [2.0b3 OAuth migration and examples](https://github.com/canonical/paas-charm/blob/32a2f5c/docs/how-to/upgrade.rst)
+- [2.0b4 `env` templates](https://github.com/canonical/paas-charm/blob/feat/relation-env-templates/docs/reference/paas-config.rst#environment-variable-templates)
 - [`paas-config.yaml` reference](https://documentation.ubuntu.com/paas-charm/latest/reference/paas-config/)
 - [Custom relations reference](https://documentation.ubuntu.com/paas-charm/latest/reference/custom-relations/)
 - [uv plugin migration](https://documentation.ubuntu.com/paas-charm/latest/how-to/uv-migration/)
@@ -104,6 +105,7 @@ The charm-owned, build-time `paas-config.yaml` sits next to `charmcraft.yaml`. T
 | `prometheus.scrape_configs` | Extra scrape jobs, appended to the framework job. |
 | `config.options` | Rename environment variables generated from config options and secrets. |
 | `relations.<endpoint>` | Since 2.0b3, package OAuth `redirect-path` and `scopes` for a `requires` endpoint with `interface: oauth`. |
+| `env` | Since 2.0b4, build workload environment variables from `{{ relations.* }}`, `{{ config.* }}` and `{{ app.* }}` templates, replacing remapping scripts. See the [env templates recipe](../skills/12factor-v2-upgrade/references/paas_config_recipes.md#environment-variable-templates). |
 
 The old `<endpoint>-redirect-path` and `<endpoint>-scopes` Juju options are no longer read.
 Remove their environment mappings too. See the [OAuth migration recipe](../skills/12factor-v2-upgrade/references/paas_config_recipes.md#oauth-redirect-path-and-scopes)

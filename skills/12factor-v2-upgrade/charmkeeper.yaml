@@ -55,6 +55,7 @@ guardrails:
           - "noxfile.py"
           - "justfile"
           - "src/**"
+          - "**/*.sh"
           - "tests/**"
           - "terraform/**"
           - ".github/workflows/**"
@@ -109,7 +110,9 @@ extra:
        `webserver-port`, `metrics-port` and `metrics-path` options. Replace the `redis`
        endpoint with `valkey`. Fetch `loki_push_api` version 1.
     3. Dependencies: delete requirements.txt, declare the dependencies in pyproject.toml
-       with `requires-python = ">=3.14"` and `paas-charm>=2.0b3,<3`, and drop pins of
+       with `requires-python = ">=3.14"` and a 2.x-only pin such as
+       `paas-charm>=2.0b3,<3` (`>=2.0b4,<3` when paas-config.yaml uses env templates), and
+       drop pins of
        ops, pydantic, jsonschema, cosl and dpcharmlibs-interfaces unless the charm's own
        code needs them. Run `uv lock` in the charm directory and commit uv.lock. If uv is
        unavailable, say so in the pull request body instead of hand-writing the lock file.
@@ -127,7 +130,11 @@ extra:
        1.x charm did not override them, since the matching Juju config options no longer
        exist and docs need a real file to point at. Move bespoke prometheus_scrape wiring into
        `prometheus.scrape_configs`. Use `config.options` to keep workload environment
-       variable names that the application already reads. Only add keys the repository
+       variable names that the application already reads, and `env` templates for variables
+       built from relation data or `app` fields. Delete every script or code path that
+       remapped environment variables (entrypoint `export` lines, `services.*.environment`
+       copies, charm code editing the generated environment) once paas-config.yaml covers it,
+       and remove a wrapper script that is left empty along with its rockcraft.yaml references. Only add keys the repository
        actually needs. Do not add a `dump` part for it: the extension stages it.
        For requires endpoints with interface oauth, follow the skill's OAuth recipe: move
        redirect-path and scopes to relations.<endpoint>, converting scopes to a YAML list.

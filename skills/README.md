@@ -14,11 +14,11 @@ See [CONTRIBUTING.md](../CONTRIBUTING.md) for when a skill is required.
 
 | Skill | Description |
 | --- | --- |
+| [`12factor-v2-best-practices`](12factor-v2-best-practices/) | Audit a `paas-charm` 2.x 12-factor app and move env remapping into `paas-config.yaml` |
 | [`12factor-v2-upgrade`](12factor-v2-upgrade/) | Migrate a 12-factor app from `paas-charm` 1.x to 2.0 on Ubuntu 26.04 LTS |
 
 ## Planned skills
 
-- `12f-v2-best-practices`
 - `operator-workflow-to-charm-ci-migration`, `charm-ci-v1-best-practices`
 - `terraform-cc008-migration`, `terraform-cc008-best-practices`
 - `charm-best-practices`

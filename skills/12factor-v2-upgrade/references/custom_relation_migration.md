@@ -79,7 +79,10 @@ class TemporalRelation(CustomRelation):
         self._connection_info()
 
     def gen_environment(self) -> dict[str, str]:
-        connection_info = self._connection_info()
+        try:
+            connection_info = self._connection_info()
+        except InvalidRelationDataError:
+            return {}  # ensure_ready() reports it; gen_environment() must not raise.
         if connection_info is None:
             return {}
         host, port = connection_info

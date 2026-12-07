@@ -1,0 +1,112 @@
+# Copyright 2026 Canonical Ltd.
+# See LICENSE file for licensing details.
+#
+# CharmKeeper campaign recipe. Launch it with the GitHub blob URL of this file, for example:
+# https://github.com/canonical/platform-engineering/blob/main/skills/12factor-v2-best-practices/charmkeeper.yaml
+schema: v1
+model: claude-sonnet-5
+description: Apply paas-charm 2.x best practices to 12-factor charms and move env remapping into paas-config.yaml
+
+eligibility:
+  include:
+    - files: "**/charmcraft.yaml"
+      contains: "ubuntu@26.04"
+  exclude:
+    - name: Repository in maintenance-mode
+      topic: "maintenance-mode"
+      exists: true
+    - name: Not yet on paas-charm 2.x, use the 12factor-v2-upgrade recipe first
+      command: >-
+        uvx --from '{RECIPE_GIT_URL_BASE}#subdirectory=validators/paas-charm-v2'
+        paas-charm-v2 . --check charm-base --check rock-base
+      exit_code: 1
+    - name: Already follows the required best practices
+      command: >-
+        uvx --from '{RECIPE_GIT_URL_BASE}#subdirectory=validators/12factor-v2-best-practices'
+        12factor-v2-best-practices .
+      exit_code: 0
+
+action: call-llm
+
+pull_request:
+  title: "chore: apply paas-charm 2.x best practices"
+  branch: "charmkeeper/recipe/12factor-v2-best-practices"
+  labels:
+    - 12-factor
+    - paas-charm
+
+guardrails:
+  - editable_files:
+      - type: matched
+        files:
+          - "**/charmcraft.yaml"
+          - "**/rockcraft.yaml"
+          - "**/paas-config.yaml"
+          - "**/pyproject.toml"
+          - "**/uv.lock"
+          - "**/*.sh"
+          - "src/**"
+          - "charm/src/**"
+          - "tests/unit/**"
+          - "charm/tests/unit/**"
+    undeletable_files:
+      - "tests/**"
+      - "charm/tests/**"
+
+tests:
+  - name: Required best practices
+    prompt: >-
+      The 12factor-v2-best-practices validator must report no required findings. Run it
+      yourself and fix them before finishing.
+    run: |
+      uvx --from '{RECIPE_GIT_URL_BASE}#subdirectory=validators/12factor-v2-best-practices' 12factor-v2-best-practices . --verbose
+
+extra:
+  skills:
+    - "./"
+  llm-prompt: |
+    Apply the 12factor-v2-best-practices skill that has been installed for you to this
+    12-factor app repository, which already runs paas-charm 2.x on Ubuntu 26.04 LTS. The skill
+    carries the workflow, the rules in references/best-practices.md and a review checklist.
+
+    The sandbox is bare: charmcraft, rockcraft and juju are NOT available. Edit the project
+    files in place.
+
+    Run the validator first:
+
+        uvx --from '{RECIPE_GIT_URL_BASE}#subdirectory=validators/12factor-v2-best-practices' 12factor-v2-best-practices . --verbose
+
+    Fix every required finding:
+
+    1. paas-charm pin: the pin must resolve to 2.x only. When a fix needs a newer release than
+       the lock holds (`env` needs 2.0b4), re-lock first with
+       `uv lock --upgrade-package paas-charm`; raise the pin (`>=2.0b4,<3`) only when the pin
+       itself blocks the release, then re-lock. Leave an existing 2.x-only pin
+       (`>=2,<3`, `==2.*`, `==2.0.1`) alone otherwise; fix pins that admit 1.x or 3.x. Set
+       `requires-python = ">=3.14"` and commit `uv.lock`. If uv is unavailable, say so in the
+       pull request body instead of hand-writing the lock file.
+    2. Custom relations: move every hand-coded relation (direct relation_* event observers,
+       manual environment injection) into a paas_charm.relations.CustomRelation subclass
+       registered through the charm's `custom_relations`. Keep the existing behaviour and
+       carry its required-versus-optional semantics into the endpoint's `optional` flag.
+    3. Env remapping: for every `env-remap` finding, add the suggested `config.options` or
+       `env` entry to paas-config.yaml next to charmcraft.yaml, then delete the remapping line.
+       `env` needs paas-charm 2.0b4 or later: check the pin in pyproject.toml and the version in
+       uv.lock. Re-lock first (`uv lock --upgrade-package paas-charm`) and raise the pin only if
+       it blocks 2.0b4. Only if neither resolves, use the skill's fallbacks (config.options for config
+       renames, or have the script read the generated variable, for example
+       `psql "${POSTGRESQL_DB_CONNECT_STRING}"`) and leave other remaps in place, listing them
+       in the pull request body.
+       Resolve generic `<app|config|relations>.<field>` suggestions from the field table in the
+       skill references. Delete a wrapper script that is left with only `exec`, remove the
+       rockcraft.yaml lines that install or call it, and point the service `command` at the
+       application. Delete a charm `_gen_environment` override once paas-config.yaml covers it.
+       Keep logic that templates cannot express and explain it in the pull request body.
+    4. Update unit tests that assert on the removed code paths or environment.
+
+    Do not make up metadata, relation optionality or dashboards for recommended findings:
+    list them in the pull request body as follow-ups for maintainers. Do not touch unrelated
+    files.
+
+    In the pull request body, list every remap moved as `source -> paas-config.yaml entry`,
+    every file deleted, and any remap kept on purpose.

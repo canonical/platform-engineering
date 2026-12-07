@@ -5,16 +5,18 @@ description: >
   every rock to the Ubuntu 26.04 LTS base, renames the Flask and Django workload container and
   OCI resource to app and app-image, relocates workload paths under /app, converts the charm to
   the uv plugin with a pinned paas-charm 2.x dependency, moves hand-coded relations into
-  CustomRelation classes, migrates OAuth settings to paas-config.yaml for 2.0b3, and validates the result.
+  CustomRelation classes, moves OAuth settings and env remapping into paas-config.yaml, and
+  validates the result.
   WHEN: upgrade paas-charm, migrate to paas-charm 2.0, paas-charm v1 to v2, 12-factor Ubuntu
   26.04 migration, bump charm or rock base to 26.04, rename flask-app container to app, rename
   django-app-image, migrate charm plugin to uv plugin, pin paas-charm 2.x, create
   paas-config.yaml, convert integration to CustomRelation, replace secret-storage with peers,
-  replace redis with valkey, fix flask-secret-key app-secret-key, run paas-charm-v2 validator.
+  replace redis with valkey, fix flask-secret-key app-secret-key, remove env remapping script,
+  run paas-charm-v2 validator.
 license: Apache-2.0
 metadata:
   author: Canonical Platform Engineering
-  version: "1.2.0"
+  version: "1.3.0"
   summary: Migrates a 12-factor charm and its rocks from paas-charm 1.x to 2.0 on Ubuntu 26.04 LTS, then validates the result.
   tags:
     - 12-factor
@@ -162,7 +164,9 @@ extension provides both. Declaring `parts.charm` alongside an extension fails th
   `python-version` of charm jobs, and any Python version policy in `renovate.json` (for example
   `allowedVersions: "<3.13"` or a "Python 3.12 / Ubuntu 24.04" description), so Renovate keeps
   maintaining the new version instead of fighting it.
-- Require `paas-charm>=2.0b3,<3` so the runtime understands static OAuth settings.
+- Require a 2.x-only pin such as `paas-charm>=2.0b3,<3` so the runtime understands static OAuth
+  settings. Tighter or looser bounds are fine when they exclude 1.x and 3.x. Use
+  `paas-charm>=2.0b4,<3` when the charm uses `env` templates in `paas-config.yaml`.
 - Remove pins of `ops`, `pydantic`, `jsonschema`, `cosl` and `dpcharmlibs-interfaces` unless the
   charm's own code needs them; `paas-charm` 2.0 pins its own versions and older pins make
   `uv lock` fail.
@@ -186,7 +190,7 @@ uv lock
 - Keep CI working: the charm's `uv.lock` (next to `charmcraft.yaml`; other `uv.lock` files in the repository are unrelated) has no license header and no comment style, so add its path to
   `header.paths-ignore` in `.licenserc.yaml` (skywalking-eyes fails otherwise), and replace every
   reference to the deleted `requirements.txt` in `tox.ini`, `pyproject.toml`, `Makefile` and
-  workflows (for example `-r{toxinidir}/charm/requirements.txt`) with `paas-charm>=2.0b3,<3`
+  workflows (for example `-r{toxinidir}/charm/requirements.txt`) with `paas-charm>=2.0b4,<3`
   or the dependency group.
 
 ### Step 4: Apply the contract renames
@@ -318,8 +322,15 @@ Adopt, in this order of value:
 3. `prometheus.scrape_configs` — replaces any bespoke `prometheus_scrape` wiring in `src/`, for
    sidecar or worker metrics. Use the `@scheduler` placeholder for unit-0-only targets.
 4. `framework_logging_format: json` — for Flask, Django and FastAPI only.
-5. `config.options` — replaces code that renamed environment variables for the workload, and
-   lets the workload keep the variable names it already reads instead of being changed.
+5. `config.options` and `env` — replace every script or code path that remaps environment
+   variables for the workload: `export DEST="$SRC"` lines in rock entrypoints or service
+   commands, `services.*.environment` entries that copy generated variables, and charm code that
+   edits the generated environment. Use `config.options` to rename a config option or secret,
+   and `env` templates (2.0b4) for anything built from relation data, `app` fields, several
+   values or a fallback (`${A:-x}` becomes `| default('x')`). Then delete the remapping code,
+   and delete a wrapper script that has nothing left, together with its `rockcraft.yaml`
+   references. See the
+   [env templates recipe](references/paas_config_recipes.md#environment-variable-templates).
 6. For each `requires` endpoint with `interface: oauth`, move the effective
    `<endpoint>-redirect-path` and `<endpoint>-scopes` to `relations.<endpoint>`.
    Check deployment overrides before choosing the packaged values; if deployments disagree,

@@ -33,6 +33,8 @@ config:
       secret-env-vars:
         username: SERVICE_USERNAME
         password: SERVICE_PASSWORD
+env:                              # 2.0b4 and later
+  DATABASE_URL: "{{ relations.postgresql.connect_string }}"
 ```
 
 ## Framework defaults
@@ -147,6 +149,71 @@ Without a mapping, a user-defined option cannot replace a framework field of the
 `application-root` option does not override Flask's `flask-application-root` unless mapped
 explicitly.
 
+## Environment variable templates
+
+Since 2.0b4, `env` builds workload environment variables from relation data, charm configuration
+and application settings. It replaces wrapper scripts, `services.*.environment` copies and charm
+code that remapped the generated variables. Each key is used verbatim as the variable name; each
+value is a template:
+
+```yaml
+env:
+  DATABASE_URL: "{{ relations.postgresql.connect_string }}"
+  MAIL_SERVER: "{{ relations.smtp.host }}:{{ relations.smtp.port }}"
+  AUTH_ISSUER: "{{ relations.oidc.issuer_url }}"
+  PUBLIC_URL: "{{ app.base_url }}"
+  LOG_LEVEL: "{{ config['log-level'] | default('info') }}"
+  API_TOKEN: "{{ config.credentials.token }}"
+  PRICE_LABEL: costs $5
+```
+
+Syntax:
+
+- Only output expressions with static dotted paths or quoted keys, such as
+  `{{ relations['http-proxy'].https_proxy }}`. Quote YAML values that start with `{{`.
+- The only filter is `default('text')`, used when the field or its parent is absent. Empty
+  strings, zero and false are values.
+- Text outside expressions is literal, including `$`. Calls, control statements, dynamic keys
+  and other filters are rejected.
+
+Namespaces:
+
+| Namespace | Fields |
+| --- | --- |
+| `app` | `name`, `base_url`, `port` |
+| `config` | Options by exact name; `secret` options take one content key (`config.creds.token`) |
+| `relations` | Fields of the relation with that endpoint name, see below |
+
+| Relation | Fields |
+| --- | --- |
+| `postgresql`, `mysql`, `mongodb` | `uris`, `connect_string`, `scheme`, `netloc`, `path`, `params`, `query`, `fragment`, `username`, `password`, `hostname`, `port`, `name` |
+| `rabbitmq` | `hostname`, `hostnames` (JSON array), `port`, `username`, `password`, `vhost`, `connect_strings`, and the URL parts above except `name` |
+| `valkey` | Relation data fields (`mode`, `version`, `read_only_endpoints`, `sentinel_endpoints`) and the URL parts above |
+| OAuth endpoints | `client_id`, `client_secret`, `issuer_url`, `authorization_endpoint`, `token_endpoint`, `userinfo_endpoint`, `jwks_endpoint`, `scopes`, `provider_name`, `redirect_path`, `redirect_uri`, `user_name_attribute` |
+| `tracing` | `endpoint`, `service_name` |
+| `ingress` | `url` |
+| `peers` | `fqdns` |
+| `openfga`, `s3`, `saml`, `smtp`, `http-proxy` | Relation data fields by Python attribute name; collections render as JSON |
+
+Templates apply after every other source, so they can replace any variable. A template whose
+reference has no value and no default sets nothing and keeps any existing variable. The
+generated variables stay set: `DATABASE_URL` does not remove `POSTGRESQL_DB_CONNECT_STRING`.
+The charm validates templates at startup and fails the hook on unknown namespaces, endpoints,
+options or built-in fields.
+
+Moving a remap into `paas-config.yaml`:
+
+| Before | After |
+| --- | --- |
+| `export DATABASE_URL="$POSTGRESQL_DB_CONNECT_STRING"` in an entrypoint | `env: {DATABASE_URL: "{{ relations.postgresql.connect_string }}"}` |
+| `export LOG_LEVEL="${FLASK_LOG_LEVEL:-info}"` | `env: {LOG_LEVEL: "{{ config['log-level'] \| default('info') }}"}`, or `config.options: {log-level: {env-var: LOG_LEVEL}}` without the fallback |
+| `services.web.environment: {BASE_URL: $APP_BASE_URL}` | `env: {BASE_URL: "{{ app.base_url }}"}` |
+| Charm code setting `env["SMTP_URL"] = f"smtp://{host}:{port}"` | `env: {SMTP_URL: "smtp://{{ relations.smtp.host }}:{{ relations.smtp.port }}"}` |
+
+After moving, delete the remapping lines. Delete a wrapper script that only remapped variables,
+and point the rock service `command` back at the application. Keep logic that templates cannot
+express (conditionals, computed values) and say why in the pull request.
+
 ## OAuth redirect path and scopes
 
 In 2.0b3, OAuth settings are packaged per endpoint. Use the name from `requires` in
@@ -180,6 +247,7 @@ Lowest to highest:
 2. Built-in relations and Prometheus metrics
 3. Custom relations, in registration order
 4. Explicit `config.options` mappings whose source has a value
+5. `env` templates whose references resolve or have defaults (2.0b4)
 
 The charm logs a warning when a relation or mapping replaces an existing variable, naming the
 variable but never its value.
