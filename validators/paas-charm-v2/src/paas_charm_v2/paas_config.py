@@ -5,12 +5,15 @@
 
 The schema mirrors the ``paas-charm`` 2.0 reference documentation: top-level
 ``port``, ``metrics-port``, ``metrics-path``, ``framework_logging_format``,
-``prometheus``, ``relations`` and ``config`` keys.
+``prometheus``, ``relations``, ``config`` and (since 2.0b4) ``env`` keys.
 """
 
 import re
 from collections.abc import Mapping
 from typing import Any
+
+import jinja2
+from jinja2 import nodes
 
 TOP_LEVEL_KEYS = frozenset(
     {
@@ -21,8 +24,72 @@ TOP_LEVEL_KEYS = frozenset(
         "prometheus",
         "config",
         "relations",
+        "env",
     }
 )
+
+# Template fields exposed by built-in relations in paas-charm 2.0b4, mirroring
+# ``paas_charm.template_context.template_endpoints``. Relations wrapped from an interface library
+# expose that library's model fields, which cannot be checked statically.
+DATABASE_FIELDS = frozenset(
+    {
+        "uris",
+        "connect_string",
+        "scheme",
+        "netloc",
+        "path",
+        "params",
+        "query",
+        "fragment",
+        "username",
+        "password",
+        "hostname",
+        "port",
+        "name",
+    }
+)
+BUILT_IN_TEMPLATE_FIELDS: dict[str, frozenset[str]] = {
+    "postgresql": DATABASE_FIELDS,
+    "mysql": DATABASE_FIELDS,
+    "mongodb": DATABASE_FIELDS,
+    "rabbitmq": (DATABASE_FIELDS - {"name"}) | {"hostnames", "vhost", "connect_strings"},
+    "valkey": (DATABASE_FIELDS - {"name"})
+    | {"mode", "version", "read_only_endpoints", "sentinel_endpoints"},
+    "s3": frozenset(
+        {
+            "access_key",
+            "secret_key",
+            "region",
+            "storage_class",
+            "bucket",
+            "endpoint",
+            "path",
+            "tls_ca_chain",
+            "attributes",
+        }
+    ),
+    "tracing": frozenset({"endpoint", "service_name"}),
+    "ingress": frozenset({"url"}),
+    "peers": frozenset({"fqdns"}),
+}
+OAUTH_TEMPLATE_FIELDS = frozenset(
+    {
+        "client_id",
+        "client_secret",
+        "issuer_url",
+        "authorization_endpoint",
+        "token_endpoint",
+        "userinfo_endpoint",
+        "jwks_endpoint",
+        "scopes",
+        "provider_name",
+        "redirect_path",
+        "redirect_uri",
+        "user_name_attribute",
+    }
+)
+INTERFACE_BACKED_TEMPLATE_ENDPOINTS = frozenset({"openfga", "smtp", "saml", "http-proxy"})
+APP_TEMPLATE_FIELDS = frozenset({"name", "base_url", "port"})
 
 # Structured framework logging is only implemented for the Gunicorn/Uvicorn frameworks.
 STRUCTURED_LOGGING_FRAMEWORKS = frozenset({"flask", "django", "fastapi"})
@@ -177,13 +244,148 @@ def _check_relations(section: Any, oauth_endpoints: set[str] | None) -> list[str
     return violations
 
 
+# Templates are only parsed for validation, never rendered.
+_JINJA = jinja2.Environment(autoescape=True)
+
+
+def _template_path(node: nodes.Expr) -> tuple[str, ...]:
+    """Return the static lookup path of a template expression."""
+    if isinstance(node, nodes.Name):
+        return (node.name,)
+    if isinstance(node, nodes.Getattr):
+        return (*_template_path(node.node), node.attr)
+    if (
+        isinstance(node, nodes.Getitem)
+        and isinstance(node.arg, nodes.Const)
+        and isinstance(node.arg.value, str)
+    ):
+        return (*_template_path(node.node), node.arg.value)
+    raise ValueError("expected a static field lookup using dot notation or quoted keys")
+
+
+def parse_env_template(source: str) -> list[tuple[str, ...]]:
+    """Return the static lookup paths referenced by an ``env`` template.
+
+    Raises:
+        ValueError: If the template uses syntax that paas-charm 2.0b4 rejects.
+    """
+    if "\0" in source:
+        raise ValueError("template cannot contain NUL")
+    try:
+        tree = _JINJA.parse(source)
+    except jinja2.TemplateSyntaxError as exc:
+        raise ValueError(exc.message or "invalid Jinja syntax") from exc
+    paths: list[tuple[str, ...]] = []
+    for output in tree.body:
+        if not isinstance(output, nodes.Output):
+            raise ValueError("only Jinja output expressions are supported")
+        for node in output.nodes:
+            if isinstance(node, nodes.TemplateData):
+                continue
+            if isinstance(node, nodes.Filter):
+                if not (
+                    node.name == "default"
+                    and node.node is not None
+                    and len(node.args) == 1
+                    and isinstance(node.args[0], nodes.Const)
+                    and isinstance(node.args[0].value, str)
+                    and not (node.kwargs or node.dyn_args or node.dyn_kwargs)
+                ):
+                    raise ValueError("expected default('literal string') after a field lookup")
+                node = node.node
+            paths.append(_template_path(node))
+    return paths
+
+
+def _env_reference_error(
+    path: tuple[str, ...],
+    declared_options: Mapping[str, str | None] | None,
+    endpoints: Mapping[str, frozenset[str] | None] | None,
+) -> str | None:
+    """Return why a template reference is invalid, or None.
+
+    ``endpoints`` maps every endpoint available to templates to its known fields, or None when
+    they come from an interface library. A declared endpoint with no fields is a relation whose
+    data paas-charm does not expose to templates.
+    """
+    match path:
+        case ("app", field):
+            return None if field in APP_TEMPLATE_FIELDS else "unknown application field"
+        case ("config", option, *keys):
+            if declared_options is None:
+                return None
+            if option not in declared_options:
+                return f"unknown charm configuration option {option!r}"
+            if declared_options[option] == "secret":
+                return None if len(keys) == 1 else "secret options require one content key"
+            return "only secret options can be indexed" if keys else None
+        case ("relations", endpoint, field):
+            if endpoints is None:
+                return None
+            if endpoint not in endpoints:
+                return "unknown relation endpoint"
+            fields = endpoints[endpoint]
+            if fields is None:
+                return None
+            if not fields:
+                return "relation does not expose template fields"
+            if field not in fields:
+                return "unknown built-in relation field"
+            return None
+        case _:
+            return "unknown namespace; use app, config or relations"
+
+
+def check_env_templates(
+    section: Any,
+    declared_options: Mapping[str, str | None] | None = None,
+    endpoints: Mapping[str, frozenset[str] | None] | None = None,
+) -> list[str]:
+    """Return violations for the ``env`` templates added in paas-charm 2.0b4."""
+    return _check_env(section, declared_options, endpoints)
+
+
+def _check_env(
+    section: Any,
+    declared_options: Mapping[str, str | None] | None,
+    endpoints: Mapping[str, frozenset[str] | None] | None,
+) -> list[str]:
+    """Return violations for the ``env`` templates added in paas-charm 2.0b4."""
+    if not isinstance(section, dict):
+        return ["paas-config.yaml: env must be a mapping"]
+    violations: list[str] = []
+    for name, template in section.items():
+        where = f"paas-config.yaml: env.{name}"
+        if not isinstance(name, str) or not name or "=" in name or "\0" in name:
+            violations.append(f"paas-config.yaml: env has an invalid variable name {name!r}")
+            continue
+        if not isinstance(template, str):
+            violations.append(f"{where} must be a string; quote values that start with {{{{")
+            continue
+        try:
+            paths = parse_env_template(template)
+        except ValueError as exc:
+            violations.append(f"{where}: {exc}")
+            continue
+        for path in paths:
+            error = _env_reference_error(path, declared_options, endpoints)
+            if error:
+                violations.append(f"{where}: {'.'.join(path)}: {error}")
+    return violations
+
+
 def check_paas_config(
     config: dict[str, Any],
     framework: str | None = None,
     declared_options: Mapping[str, str | None] | None = None,
     oauth_endpoints: set[str] | None = None,
+    endpoints: Mapping[str, frozenset[str] | None] | None = None,
+    validate_env: bool = True,
 ) -> list[str]:
-    """Return violations for a parsed ``paas-config.yaml`` document."""
+    """Return violations for a parsed ``paas-config.yaml`` document.
+
+    ``validate_env`` is False when the caller reports ``env`` findings separately.
+    """
     violations = [
         f"paas-config.yaml: unknown top-level field: {name}"
         for name in sorted(set(config) - TOP_LEVEL_KEYS)
@@ -210,4 +412,6 @@ def check_paas_config(
         violations += _check_config(config["config"], declared_options)
     if "relations" in config:
         violations += _check_relations(config["relations"], oauth_endpoints)
+    if validate_env and "env" in config:
+        violations += _check_env(config["env"], declared_options, endpoints)
     return violations

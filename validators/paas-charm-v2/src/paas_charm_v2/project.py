@@ -18,6 +18,7 @@ RENAMED_CONTAINER_FRAMEWORKS = ("flask", "django")
 
 SKIPPED_DIRECTORIES = {
     ".git",
+    ".terraform",
     ".tox",
     ".venv",
     "node_modules",
